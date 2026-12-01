@@ -125,6 +125,14 @@ export interface Prayer {
   itemOrder: number
   createdAt: string
   updatedAt: string
+  // 대표기도만 non-null. 백엔드 배포 전 응답에는 필드가 없을 수 있다(undefined → 기간 묶음 폴백).
+  meeting?: PrayerMeetingRef | null
+}
+
+export interface PrayerMeetingRef {
+  id: string
+  title: string
+  meetingDate: string // YYYY-MM-DD
 }
 
 export interface WeeklyFormSummary {

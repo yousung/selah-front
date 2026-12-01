@@ -74,6 +74,7 @@ export const adminApi = axios.create({
 `Prayer.category`는 `daily`(일상기도), `topics`(기도제목), `pastoral`(목회기도), `representative`(대표기도) 중 하나다.
 `/prayers/current`는 선택한 카테고리에서 최신 등록 기간의 항목을 `itemOrder` 표시 순서로 소비한다.
 `/prayers/archive`는 선택한 카테고리에서 최신 등록 기간을 제외한 이전 기도문을 최근 기간부터 소비한다.
+`Prayer.meeting`(`{ id, title, meetingDate: 'YYYY-MM-DD' } | null`, 선택 필드)은 대표기도의 기도회(PrayerMeeting) 참조다. 대표기도만 non-null이며 `startDate=endDate=meetingDate`. `PrayerContent`는 `meeting`이 있으면 이전 목록을 `meeting.id`로 묶어 `meeting.title`·기도문 수를 표시하고, 현재/선택 상세 상단에 `meeting.title`을 표시한다. 필드가 없거나 null이면(백엔드 배포 전 응답 포함) 기존처럼 `startDate:endDate` 기간으로 묶고 첫 기도문 제목을 라벨로 쓴다.
 본문은 HTML로 렌더하지 않고 `white-space: pre-line`으로 줄바꿈만 보존한다.
 
 `/videos/:id/manifest`는 DASH MPD **전문**을 문자열로 준다(`Cache-Control: no-store`).

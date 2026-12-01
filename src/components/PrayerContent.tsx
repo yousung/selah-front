@@ -40,16 +40,19 @@ export function PrayerContent({ headerTarget, category }: { headerTarget: HTMLEl
   } = showArchive ? archiveQuery : currentQuery
 
   const sortedPrayers = prayers ? [...prayers].sort((a, b) =>
-    b.startDate.localeCompare(a.startDate) || b.endDate.localeCompare(a.endDate) || a.itemOrder - b.itemOrder,
+    b.startDate.localeCompare(a.startDate) || b.endDate.localeCompare(a.endDate)
+      || (a.meeting?.id ?? '').localeCompare(b.meeting?.id ?? '') || a.itemOrder - b.itemOrder,
   ) : []
+  // 대표기도는 기도회(meeting) 단위로 묶는다. meeting이 없는 응답(백엔드 배포 전·다른 분류)은 기존 기간 묶음.
   const periods = new Map<string, Prayer[]>()
   for (const prayer of sortedPrayers) {
-    const key = `${prayer.startDate}:${prayer.endDate}`
+    const key = prayer.meeting ? `meeting:${prayer.meeting.id}` : `${prayer.startDate}:${prayer.endDate}`
     const group = periods.get(key)
     if (group) group.push(prayer)
     else periods.set(key, [prayer])
   }
   const visiblePrayers = showArchive ? (periods.get(selectedPeriod ?? '') ?? []) : sortedPrayers
+  const visibleMeeting = category === 'representative' ? visiblePrayers[0]?.meeting : null
 
   return (
     <section id="memorize-panel-prayer" role="tabpanel" aria-labelledby="memorize-tab-prayer">
@@ -173,7 +176,7 @@ export function PrayerContent({ headerTarget, category }: { headerTarget: HTMLEl
                 border: 'none', borderBottom: '1px solid var(--divider)', background: 'transparent',
                 color: 'var(--ink-0)', textAlign: 'left', cursor: 'pointer',
               }}>
-                <span style={{ fontSize: fs(14), lineHeight: 1.6 }}>{group[0].title}</span>
+                <span style={{ fontSize: fs(14), lineHeight: 1.6, minWidth: 0, overflowWrap: 'anywhere' }}>{group[0].meeting?.title ?? group[0].title}</span>
                 <span style={{ fontSize: fs(12), color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
                   {group.length}편 <span aria-hidden="true">→</span>
                 </span>
@@ -184,6 +187,22 @@ export function PrayerContent({ headerTarget, category }: { headerTarget: HTMLEl
 
         {!isLoading && !error && visiblePrayers.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column' }}>
+            {visibleMeeting && (
+              <p
+                style={{
+                  margin: `0 0 ${fs(8)}`,
+                  fontFamily: SERIF,
+                  fontSize: fs(18),
+                  lineHeight: 1.5,
+                  fontWeight: 700,
+                  color: 'var(--primary-700)',
+                  wordBreak: 'keep-all',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {visibleMeeting.title}
+              </p>
+            )}
             {visiblePrayers.map((prayer, index) => category === 'representative' ? (
               <article key={`${prayer.id}:${prayer.content}`}>
                 <PrayerSection title={prayer.title} body={prayer.content} headingLevel={2} />
