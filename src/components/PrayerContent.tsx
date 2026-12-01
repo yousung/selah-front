@@ -173,7 +173,9 @@ export function PrayerContent({ headerTarget, category }: { headerTarget: HTMLEl
                 border: 'none', borderBottom: '1px solid var(--divider)', background: 'transparent',
                 color: 'var(--ink-0)', textAlign: 'left', cursor: 'pointer',
               }}>
-                <span style={{ fontSize: fs(14), lineHeight: 1.6 }}>{group[0].title}</span>
+                <span style={{ fontSize: fs(14), lineHeight: 1.6 }}>
+                  {category === 'representative' ? `${group[0].startDate} 대표기도` : group[0].title}
+                </span>
                 <span style={{ fontSize: fs(12), color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
                   {group.length}편 <span aria-hidden="true">→</span>
                 </span>

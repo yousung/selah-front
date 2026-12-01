@@ -33,7 +33,13 @@ try {
       const list = page.getByLabel(`${label} 이전 목록`, { exact: true })
       await list.getByRole('button').first().waitFor()
       assert.equal(await list.getByRole('button').count(), 2, 'Both dates define the period')
-      assert.doesNotMatch(await page.locator('#prayer-category-panel').innerText(), /2026|9월|2026-09/)
+      const listText = await page.locator('#prayer-category-panel').innerText()
+      if (value === 'representative') {
+        assert.match(listText, /2026-09-01 대표기도/)
+        assert.doesNotMatch(listText, /representative-first/)
+      } else {
+        assert.doesNotMatch(listText, /2026|9월|2026-09/)
+      }
       assert.ok((await list.getByRole('button').first().innerText()).includes('2편'))
       assert.equal(await page.locator('#prayer-category-panel article').count(), 0, 'List must not expose every archived body')
       await list.getByRole('button').first().click()
