@@ -3,7 +3,7 @@ import { api } from '@/lib/api'
 import { useSettingsStore } from '@/store/settingsStore'
 import { useCachedMediaStore } from '@/store/cachedMediaStore'
 import { isPlayableInQueue } from '@/lib/liveVideo'
-import { downloadMedia, downloadVideoWithAudio, isOfflineMediaSupported, cancelDownload, deleteMedia } from '@/lib/mediaStore'
+import { downloadMedia, downloadVideoWithAudio, isOfflineMediaSupported, isStaleMediaUrlError, cancelDownload, deleteMedia } from '@/lib/mediaStore'
 import type { VideoDownloadInfo } from '@/lib/mediaStore'
 
 /**
@@ -71,24 +71,33 @@ export function useBulkDownload() {
       while (cursor < ids.length && !bulkCancelledRef.current) {
         const videoId = ids[cursor++]
         let success = false
+        // 받은 미디어 URL이 죽어 있으면 다음 시도 한 번만 `fresh=1`로 새 URL을 받는다(PlayerPage handleDownload와 같은 정책).
+        let freshUsed = false
+        let freshNext = false
         for (let attempt = 0; attempt < 3 && !success && !bulkCancelledRef.current; attempt++) {
+          const freshParams = freshNext ? { fresh: 1 } : {}
+          freshNext = false
           try {
             if (dlType === 'video') {
               const { data } = await api.get<VideoDownloadInfo>(
                 `/videos/${videoId}/download`,
-                { params: { quality: videoDownloadQuality } },
+                { params: { quality: videoDownloadQuality, ...freshParams } },
               )
               await downloadVideoWithAudio(videoId, data)
             } else {
               const { data } = await api.get<{ url: string; mimeType?: string }>(
                 `/audios/${videoId}/download`,
-                { params: { quality: 'high' } },
+                { params: { quality: 'high', ...freshParams } },
               )
               await downloadMedia(videoId, data.url, { type: dlType, mimeType: data.mimeType })
             }
             refresh()
             success = true
-          } catch {
+          } catch (error) {
+            if (!freshUsed && isStaleMediaUrlError(error)) {
+              freshUsed = true
+              freshNext = true
+            }
             if (attempt < 2 && !bulkCancelledRef.current) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)))
           }
         }

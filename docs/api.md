@@ -44,6 +44,11 @@ export const adminApi = axios.create({
 | `GET /videos/:id/manifest` | `{ manifest, duration, mimeType }` | `AudioContext` → `dashPlayer.loadDash()` |
 | `GET /videos/:id/download?quality=360p\|720p` | `{ video, audio, duration }` 각 트랙 `{ url, itag, mimeType, init, index, bitrate, clen, width?, height? }` | `PlayerPage.handleDownload`·`useBulkDownload`(비디오 모드) → `downloadVideoWithAudio()` |
 
+**`fresh=1` 1회 재요청** — 백엔드가 Invidious 응답을 URL 만료까지 캐시하므로(정책: `backend/docs/routes.md` "Invidious 응답 캐시와 `?fresh=1`"), 캐시된 URL이 일찍 죽으면 같은 요청으로는 같은 URL을 또 받는다. 그래서 실패 시 **같은 항목당 한 번만** `fresh=1`을 붙여 다시 받는다:
+- 재생(`AudioContext`): 네트워크 스트림으로 연 곡만 `freshRetryIdRef`에 올리고, `<audio>` error(스트림 경로) · shaka CRITICAL 에러 중 `isStaleUrlDashError`(BAD_HTTP_STATUS 403/410, 상태를 못 읽는 HTTP_ERROR 1002) · 비디오 DASH `loadDash()` 실패 시 `tryFreshRetry()`가 현재 위치로 `playVideo(…, { fresh: true })`를 1회 다시 부른다. 저장 파일(blob/SW/로컬 DASH) 재생과 fresh 재요청 자신은 대상이 아니다. shaka severity 게이트는 그대로이고(RECOVERABLE은 콜백 전에 걸러짐) 재시도가 나가면 에러 배너를 띄우지 않는다.
+- 다운로드(`PlayerPage.handleDownload`·`useBulkDownload`): 기존 재시도 루프 안에서 `isStaleMediaUrlError`(fetch 403/410 또는 CORS로 상태가 가려진 `TypeError`)이면 다음 시도 한 번만 `fresh=1`. 그 요청이 백엔드 캐시를 덮어쓰므로 이후 일반 재시도도 새 URL을 받는다.
+- `useBackgroundAudioHandoff`의 `/audios/:id/stream`(백그라운드 핸드오프 준비)은 fresh 재시도를 하지 않는다.
+
 ## 시편찬양제 엔드포인트 소비
 
 | 엔드포인트 | 응답 | 소비처 |
@@ -109,7 +114,8 @@ LOCAL_MEDIA_SCHEME = 'selah-file'                                               
 
 ```ts
 checkDashSupport(): Promise<DashSupport>                             // 'supported' | 'unsupported' | 'load-failed'
-ensureDashPlayer(el: HTMLMediaElement, onError): Promise<void>       // 싱글턴 Player를 el에 attach
+ensureDashPlayer(el: HTMLMediaElement, onError: (code, httpStatus) => void): Promise<void>  // 싱글턴 Player를 el에 attach. httpStatus는 BAD_HTTP_STATUS(1001)일 때만
+isStaleUrlDashError(code, httpStatus): boolean  // 403/410 또는 상태 가려진 HTTP_ERROR(1002) → fresh 재시도 대상
 loadDash(manifest: string, mimeType: string, startTime?): Promise<void>
 unloadDash(): Promise<void>                                          // 재생만 내림(attach 유지)
 destroyDash(): Promise<void>                                         // detach + Player 파괴

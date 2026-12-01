@@ -673,6 +673,17 @@ export function cancelDownload(id: string, type: 'audio' | 'video'): void {
   _activeDownloads.get(`${id}-${type}`)?.abort()
 }
 
+/**
+ * 다운로드 실패가 "받은 미디어 URL이 죽었다"로 볼 수 있는지 — 그렇다면 호출부가 `/download`를 `fresh=1`로
+ * 1회 다시 요청해 새 URL을 받는다(백엔드가 Invidious 응답을 URL 만료까지 캐시하기 때문).
+ * 403/410 외에 `TypeError`(fetch 네트워크 실패)도 포함한다: 에러 응답에 CORS 헤더가 없으면
+ * 브라우저가 상태를 가려 fetch가 TypeError로 reject한다.
+ */
+export function isStaleMediaUrlError(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status
+  return status === 403 || status === 410 || err instanceof TypeError
+}
+
 export async function downloadMedia(
   id: string,
   cdnUrl: string,
@@ -750,7 +761,7 @@ export async function downloadMedia(
     // no-Range fetch → body 스트림을 OPFS에 흘려 씀(요청 1회, 저메모리 — 전체를 메모리에 안 올림).
     // 총 크기는 CORS로 헤더(Content-Length)가 가려질 수 있어, 없으면 추정크기로 진행률 표시.
     const res = await fetch(cdnUrl, { signal: abortController.signal })
-    if (!res.ok) throw new Error(`Fetch failed: ${res.status}`)
+    if (!res.ok) throw Object.assign(new Error(`Fetch failed: ${res.status}`), { status: res.status })
     if (!res.body) throw new Error('No response body')
 
     const mediaDir = await getMediaDir(true)

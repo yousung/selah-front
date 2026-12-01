@@ -80,12 +80,14 @@ const SEVERITY_CRITICAL = 2
 /** `shaka.util.Error.Category.NETWORK` / `Code.HTTP_ERROR` (`lib/util/error.js`) */
 const CATEGORY_NETWORK = 1
 const CODE_HTTP_ERROR = 1002
+/** `shaka.util.Error.Code.BAD_HTTP_STATUS` — data[1]이 HTTP 상태코드다(`lib/util/error.js`). */
+const CODE_BAD_HTTP_STATUS = 1001
 
 let shakaNs: ShakaNamespace | null = null
 let shakaLoadPromise: Promise<ShakaNamespace> | null = null
 let player: ShakaPlayer | null = null
 let attachedEl: HTMLMediaElement | null = null
-let errorHandler: ((code: number | null) => void) | null = null
+let errorHandler: ((code: number | null, httpStatus: number | null) => void) | null = null
 // 현재 load에 쓰인 MPD blob URL. 다음 load/unload/destroy 때 해제한다(로드 직후 해제하면
 // shaka가 재시도로 매니페스트를 다시 요청할 때 URL이 이미 죽어 있을 수 있다).
 let manifestBlobUrl: string | null = null
@@ -217,6 +219,16 @@ export function reloadOnceForShakaChunk(): boolean {
 }
 
 /**
+ * 세그먼트 URL이 만료/무효화된 것으로 볼 수 있는 shaka 에러인지. 백엔드가 캐시해 둔 매니페스트의
+ * 서명 URL이 일찍 죽으면 403/410이 난다. 상태코드를 못 읽는 HTTP_ERROR(1002)도 포함한다 —
+ * 에러 응답에 CORS 헤더가 없으면 브라우저가 상태를 가려 shaka엔 일반 네트워크 실패로 보인다.
+ */
+export function isStaleUrlDashError(code: number | null, httpStatus: number | null): boolean {
+  if (code === CODE_BAD_HTTP_STATUS) return httpStatus === 403 || httpStatus === 410
+  return code === CODE_HTTP_ERROR
+}
+
+/**
  * shaka가 이 브라우저에서 MSE/ManagedMediaSource로 재생 가능한지.
  * DASH 진입 전에 반드시 확인한다 — iOS 17.1 미만 Safari처럼 MSE가 아예 없는 기기에서
  * 그냥 load()하면 실패해 **소리조차 안 난다**(오디오 폴백 경로로 떨어뜨려야 한다).
@@ -249,7 +261,7 @@ export async function checkDashSupport(): Promise<DashSupport> {
  */
 export async function ensureDashPlayer(
   el: HTMLMediaElement,
-  onError: (code: number | null) => void,
+  onError: (code: number | null, httpStatus: number | null) => void,
 ): Promise<void> {
   const ns = await loadShaka()
   // 정리가 진행 중이면 끝날 때까지 기다린다. 안 기다리면 teardown의 `removeAttribute('src')`
@@ -260,7 +272,7 @@ export async function ensureDashPlayer(
   if (!player) {
     player = new ns.Player()
     player.addEventListener('error', (event) => {
-      const detail = (event as { detail?: { code?: number; severity?: number } }).detail
+      const detail = (event as { detail?: { code?: number; severity?: number; data?: unknown[] } }).detail
       const code = detail?.code ?? null
       if (code === LOAD_INTERRUPTED || code === OPERATION_ABORTED) return
       // 세그먼트 fetch가 실패해도 **대체 스트림으로 갈아탈 수 있으면** shaka는 그 스트림을
@@ -281,7 +293,8 @@ export async function ensureDashPlayer(
         }
         return
       }
-      errorHandler?.(code)
+      const httpStatus = code === CODE_BAD_HTTP_STATUS ? Number(detail?.data?.[1]) || null : null
+      errorHandler?.(code, httpStatus)
     })
   }
   // 이 아래는 모듈 변수 `player` 대신 지역 `p`를 쓴다. attach/detach를 await하는 동안

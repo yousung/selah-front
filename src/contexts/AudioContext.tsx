@@ -6,7 +6,7 @@ import { useCachedMediaStore } from '@/store/cachedMediaStore'
 import { api } from '@/lib/api'
 import { buildLocalDashManifest, deleteMedia, getCachedMediaPlaybackUrl, isOpfsSupported, MEDIA_DOWNLOADED_EVENT, MEDIA_CORRUPT_EVENT } from '@/lib/mediaStore'
 import type { MediaDownloadedDetail } from '@/lib/mediaStore'
-import { checkDashSupport, destroyDash, ensureDashPlayer, isDashAbortError, isDashAttached, loadDash, reloadOnceForShakaChunk, setDashVideoHeight, unloadDash } from '@/lib/dashPlayer'
+import { checkDashSupport, destroyDash, ensureDashPlayer, isDashAbortError, isDashAttached, isStaleUrlDashError, loadDash, reloadOnceForShakaChunk, setDashVideoHeight, unloadDash } from '@/lib/dashPlayer'
 import { isDesktopSafari, isIosWebKit } from '@/lib/mediaStore'
 import { primeMediaElement } from '@/lib/mediaUnlock'
 import { useBackgroundAudioHandoff } from '@/lib/useBackgroundAudioHandoff'
@@ -71,7 +71,7 @@ interface AudioContextValue {
   // 두 경우에 쓴다: (1) 내부 재진입(다운로드 완료 후 전환, 캐시 실패 후 스트림 폴백),
   // (2) 사용자가 이어듣기 팝업에서 그 위치를 명시적으로 고른 경우(PlayerPage).
   // (seek이 전면 개방되어 seekTo는 이 플래그 없이도 적용된다. 이 플래그는 샤카 청크 리로드 가드 등에 쓰인다.)
-  playVideo: (video: VideoInfo, options?: { autoPlay?: boolean; skipRecentAdd?: boolean; seekTo?: number; resume?: boolean }) => Promise<void>
+  playVideo: (video: VideoInfo, options?: { autoPlay?: boolean; skipRecentAdd?: boolean; seekTo?: number; resume?: boolean; fresh?: boolean }) => Promise<void>
   stop: () => void
   togglePlay: () => void
   /** 무조건 멈춤(토글 아님). 재생 대기 중인 자동재생도 취소 — 방송중 오버레이처럼 다른 소리가 시작될 때 쓴다. */
@@ -181,6 +181,16 @@ export function AudioProvider({ children }: { children: ReactNode }) {
   const currentVideoDataRef = useRef<VideoInfo | null>(null)
   const playVideoRef = useRef<AudioContextValue['playVideo'] | null>(null)
   const localPlaybackRef = useRef<{ id: string; type: 'audio' | 'video' } | null>(null)
+  // 네트워크 스트림(매니페스트/스트림 URL)으로 재생 중인 곡 — `?fresh=1` 재요청을 **1회** 쓸 수 있는 상태.
+  // 백엔드는 Invidious 응답을 URL 만료까지(최대 5h) 캐시하므로, 그 URL이 일찍 죽으면 같은 요청으로는
+  // 같은 죽은 URL을 또 받는다. 재시도 직전에 null로 내려(동기 check-and-set) 한 번만 나가게 한다.
+  // seekTo는 이 재생이 요청받은 시작 위치다 — DASH 로드 실패 시점엔 positionRef가 아직 0이라 이걸로 복원한다.
+  // 저장 파일(blob/SW/로컬 DASH) 재생과 fresh 재요청 자신은 null로 둔다.
+  const freshRetryIdRef = useRef<{ id: string; seekTo: number | null } | null>(null)
+  // fresh 재시도가 진행 중인 곡 id. 죽은 매니페스트는 오디오·비디오 스트림이 각각 CRITICAL을 내고 loadDash도
+  // reject하므로, 첫 신호가 재시도를 띄운 뒤 남은 신호(이전 시도의 것)가 에러 배너/progressive 폴백으로
+  // 새지 않게 이 동안은 조용히 버린다. 재시도의 playVideo가 끝나면(.finally) 내린다.
+  const freshRetryInFlightRef = useRef<string | null>(null)
   const localFallbackInProgressRef = useRef(false)
   // 저장 파일 재생 감시 타이머(3초 무진행 → 손상 판정). 캐시 재생에만 설치한다.
   const cacheWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -582,6 +592,30 @@ export function AudioProvider({ children }: { children: ReactNode }) {
     setError(null)
   }, [audioHandoff, cancelAutoNext, clearCacheWatchdog, mediaMode])
 
+  // 스트림 재생 실패 시 같은 곡을 `fresh`로 한 번만 다시 연다(freshRetryIdRef 주석 참고). 다시 열었으면 true.
+  // seekTo는 지금 잡아 둔다 — playVideo가 시작하자마자 positionRef를 0으로 되돌린다.
+  const tryFreshRetry = useCallback((): boolean => {
+    const active = currentVideoDataRef.current
+    const armed = freshRetryIdRef.current
+    if (!active || armed?.id !== active.id) return false
+    freshRetryIdRef.current = null
+    const seekTo = pendingSeekRef.current ?? (positionRef.current > 0 ? positionRef.current : armed.seekTo ?? undefined)
+    // 일시정지 중 버퍼링 실패로 소리가 나면 안 된다 — MEDIA_DOWNLOADED 재진입과 같은 기준.
+    const autoPlay = isPlayingRef.current || pendingAutoPlayRef.current
+    freshRetryInFlightRef.current = active.id
+    void playVideoRef.current?.(active, { autoPlay, skipRecentAdd: true, resume: true, seekTo, fresh: true })
+      .finally(() => {
+        if (freshRetryInFlightRef.current === active.id) freshRetryInFlightRef.current = null
+      })
+    return true
+  }, [])
+
+  /** 현재 곡의 fresh 재시도가 진행 중인가(freshRetryInFlightRef 주석). */
+  const isFreshRetrying = useCallback(
+    () => freshRetryInFlightRef.current !== null && freshRetryInFlightRef.current === currentVideoIdRef.current,
+    [],
+  )
+
   useEffect(() => {
     const audio = audioRef.current
     if (!audio) return
@@ -682,6 +716,11 @@ export function AudioProvider({ children }: { children: ReactNode }) {
           })
           return
         }
+        // 스트림 URL 재생 실패(백엔드 캐시의 URL이 일찍 만료된 경우 등) → `fresh`로 URL을 새로 받아 1회 재시도.
+        // <audio>는 HTTP 상태를 노출하지 않아 원인을 가리지 않는다. 횟수는 freshRetryIdRef가 1회로 묶는다.
+        // shaka가 몰던 <audio>면 같은 실패가 shaka error로도 온다 — 이미 재시도 중이면 버린다.
+        if (isDashAttached(audio) && isFreshRetrying()) return
+        if (tryFreshRetry()) return
         setError('재생 오류가 발생했습니다.')
         setIsLoading(false)
       }],
@@ -698,11 +737,15 @@ export function AudioProvider({ children }: { children: ReactNode }) {
       else audio.src = ''
       if (blobUrlRef.current) { URL.revokeObjectURL(blobUrlRef.current); blobUrlRef.current = null }
     }
-  }, [applyPendingSeek, applyPlaybackRate, isVideoPlayback, syncPosition, updateActualDuration, updatePositionState])
+  }, [applyPendingSeek, applyPlaybackRate, isFreshRetrying, isVideoPlayback, syncPosition, tryFreshRetry, updateActualDuration, updatePositionState])
 
   // shaka error 이벤트(로드 중단/취소 코드는 dashPlayer가 걸러낸 뒤 호출) → 기존 에러 UX.
   // 이게 없으면 매니페스트/세그먼트 실패 시 사용자가 회색 화면만 보게 된다.
-  const handleDashError = useCallback((code: number | null) => {
+  const handleDashError = useCallback((code: number | null, httpStatus: number | null) => {
+    // 세그먼트 URL 만료(403/410 등) → 매니페스트를 `fresh`로 다시 받아 1회 재시도한다. 이 콜백은
+    // dashPlayer의 severity 게이트(CRITICAL만)를 통과한 뒤에만 불리고, 로컬 DASH는 freshRetryIdRef가 null이라 제외된다.
+    if (isFreshRetrying()) return
+    if (isStaleUrlDashError(code, httpStatus) && tryFreshRetry()) return
     // shaka가 <audio>를 몰고 있으면 실패한 엘리먼트도 메시지도 오디오 쪽이다.
     // (오디오만 듣는 사용자에게 "비디오 재생 오류"가 뜨면 무슨 말인지 알 수 없다.)
     const onAudio = dashOnAudioRef.current
@@ -728,9 +771,9 @@ export function AudioProvider({ children }: { children: ReactNode }) {
     // 여기서 false로 내려도 shaka는 아직 <audio>에 attach된 상태라, 이어지는 캐시 재생은
     // releaseAudioFromDash()의 isDashAttached() 검사에 걸려 정상적으로 detach 후 진행된다.
     dashOnAudioRef.current = false
-  }, [])
+  }, [isFreshRetrying, tryFreshRetry])
 
-  const playVideo = useCallback(async (video: VideoInfo, options?: { autoPlay?: boolean; skipRecentAdd?: boolean; seekTo?: number; resume?: boolean }) => {
+  const playVideo = useCallback(async (video: VideoInfo, options?: { autoPlay?: boolean; skipRecentAdd?: boolean; seekTo?: number; resume?: boolean; fresh?: boolean }) => {
     // 비공개 영상: 모든 미디어 요청 차단 + 현재 재생 중인 미디어를 즉시 멈춘다.
     // (early-return만 하면 이전 곡 오디오가 계속 재생되고, currentVideo가 이전 곡으로
     //  남아 그 곡 다운로드 완료 시 재생되는 버그가 생긴다.)
@@ -773,6 +816,9 @@ export function AudioProvider({ children }: { children: ReactNode }) {
 
     const autoPlay = options?.autoPlay ?? true
     const isVideoMode = mediaModeRef.current === 'video'
+    // 아래 스트림 분기가 URL을 받은 뒤에만 다시 켠다(저장 파일 재생·fresh 재요청은 꺼진 채로 둔다).
+    freshRetryIdRef.current = null
+    const freshParams = options?.fresh ? { fresh: 1 } : {}
 
     // ── iOS 제스처 언락 (반드시 이 함수의 첫 await 이전 = 아직 사용자 제스처 태스크 안) ──
     // 구형 iOS WebKit은 엘리먼트별로 "제스처 중 play()가 한 번 불렸는가"를 요구한다. 이 함수는
@@ -956,8 +1002,10 @@ export function AudioProvider({ children }: { children: ReactNode }) {
       try {
         const { data } = await api.get<{ manifest: string; duration: number | null; mimeType: string }>(
           `/videos/${video.id}/manifest`,
+          { params: freshParams },
         )
         if (currentVideoIdRef.current !== video.id) return
+        freshRetryIdRef.current = options?.fresh ? null : { id: video.id, seekTo: options?.seekTo ?? null }
         const dashDuration = normalizeDbDuration(data.duration)
         if (dashDuration != null) {
           hasAuthoritativeDurationRef.current = true
@@ -995,6 +1043,10 @@ export function AudioProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         // 새 load가 이전 load를 대체하며 나는 취소는 사용자 에러가 아니다(그 재생은 이미 폐기됨).
         if (isDashAbortError(e)) return
+        // 이미 fresh 재시도가 떴다(같은 실패의 shaka error가 먼저 왔다) → 이 시도는 폐기한다.
+        if (!options?.fresh && isFreshRetrying()) return
+        // 받은 매니페스트로 load()가 실패했다(세그먼트 URL 만료 등) → progressive로 내려가기 전에 `fresh`로 1회 재시도.
+        if (currentVideoIdRef.current === video.id && tryFreshRetry()) return
         // 그 외 실패(매니페스트 404/파싱 실패 등)는 **기존 progressive 스트림 경로로 폴백**한다.
         // 느리더라도 소리가 나는 게 낫다. 아래에서 audio.src를 써야 하므로 attach를 반드시 푼다.
         await releaseAudioFromDash()
@@ -1028,9 +1080,11 @@ export function AudioProvider({ children }: { children: ReactNode }) {
           ? { ...local, mimeType: 'application/dash+xml' }
           : (await api.get<{ manifest: string; duration: number | null; mimeType: string }>(
               `/videos/${video.id}/manifest`,
+              { params: freshParams },
             )).data
         // 네트워크 대기 중 트랙이 바뀌었으면(다른 곡 재생/정지) 이 결과는 폐기한다.
         if (currentVideoIdRef.current !== video.id) return
+        freshRetryIdRef.current = local || options?.fresh ? null : { id: video.id, seekTo: options?.seekTo ?? null }
         const streamDuration = normalizeDbDuration(data.duration)
         if (streamDuration != null) {
           hasAuthoritativeDurationRef.current = true
@@ -1083,6 +1137,10 @@ export function AudioProvider({ children }: { children: ReactNode }) {
           void playVideoRef.current?.(video, { ...options, autoPlay, skipRecentAdd: true, resume: true })
           return
         }
+        // 네트워크 매니페스트로 load()가 실패했다(세그먼트 URL 만료 등) → `fresh`로 1회 재시도.
+        // 이미 재시도가 떠 있으면(shaka error가 먼저 왔다) 배너 없이 이 시도만 폐기한다.
+        if (!options?.fresh && isFreshRetrying()) return
+        if (currentVideoIdRef.current === video.id && tryFreshRetry()) return
         setError('스트림을 불러올 수 없습니다.')
         setIsLoading(false)
       }
@@ -1094,10 +1152,11 @@ export function AudioProvider({ children }: { children: ReactNode }) {
     try {
       const { data } = await api.get<{ url: string; bitrate: number; encoding?: string; duration?: number | null; fallback?: boolean }>(
         `/audios/${video.id}/stream`,
-        { params: { quality: qualityRef.current } },
+        { params: { quality: qualityRef.current, ...freshParams } },
       )
       // 네트워크 대기 중 트랙이 바뀌었으면(다른 곡 재생/정지) 이 결과는 폐기한다.
       if (currentVideoIdRef.current !== video.id) return
+      freshRetryIdRef.current = options?.fresh ? null : { id: video.id, seekTo: options?.seekTo ?? null }
 
       const streamDurationVal = normalizeDbDuration(data.duration)
       if (streamDurationVal != null) {
@@ -1142,7 +1201,7 @@ export function AudioProvider({ children }: { children: ReactNode }) {
       setError('스트림을 불러올 수 없습니다.')
       setIsLoading(false)
     }
-  }, [audioHandoff, cancelAutoNext, volume, applyPlaybackRate, armCacheWatchdog, clearCacheWatchdog, handleDashError, isVideoPlayback, releaseAudioFromDash])
+  }, [audioHandoff, cancelAutoNext, volume, applyPlaybackRate, armCacheWatchdog, clearCacheWatchdog, handleDashError, isVideoPlayback, isFreshRetrying, releaseAudioFromDash, tryFreshRetry])
 
   useEffect(() => {
     playVideoRef.current = playVideo

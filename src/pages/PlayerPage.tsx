@@ -16,7 +16,7 @@ import Thumb from '@/components/Thumb'
 import LiveThumb from '@/components/LiveThumb'
 import SecretThumbPlaceholder from '@/components/SecretThumbPlaceholder'
 import { getSermonResume, clearSermonResume, type SermonResumeData } from '@/lib/sermonResume'
-import { downloadMedia, downloadVideoWithAudio, isMediaCached, isOfflineMediaSupported, cancelDownload, MEDIA_CORRUPT_EVENT } from '@/lib/mediaStore'
+import { downloadMedia, downloadVideoWithAudio, isMediaCached, isOfflineMediaSupported, isStaleMediaUrlError, cancelDownload, MEDIA_CORRUPT_EVENT } from '@/lib/mediaStore'
 import type { VideoDownloadInfo } from '@/lib/mediaStore'
 import type { MediaCorruptDetail } from '@/lib/mediaStore'
 import { useCachedMediaStore } from '@/store/cachedMediaStore'
@@ -770,19 +770,25 @@ export default function PlayerPage() {
       setDlProgress(0)
       setDlState({ key: mediaCacheKey, status: 'downloading' })
       let retries = 0
+      // 받은 미디어 URL이 죽어 있으면(403/410) 다음 시도 한 번만 `fresh=1`로 새 URL을 받는다(isStaleMediaUrlError).
+      // 그 요청이 백엔드 캐시를 덮어쓰므로 이후 일반 재시도도 새 URL을 받는다.
+      let freshUsed = false
+      let freshNext = false
       while (true) {
+        const freshParams = freshNext ? { fresh: 1 } : {}
+        freshNext = false
         try {
           if (mediaType === 'video') {
             const { data } = await api.get<VideoDownloadInfo>(
               `/videos/${id}/download`,
-              { params: { quality: videoDownloadQuality } },
+              { params: { quality: videoDownloadQuality, ...freshParams } },
             )
             await downloadVideoWithAudio(id, data, { onProgress: (p) => setDlProgress(p) })
             break
           }
           const { data } = await api.get<{ url: string; bitrate?: number; duration?: number | null; mimeType?: string }>(
             `/audios/${id}/download`,
-            { params: { quality: 'high' } },
+            { params: { quality: 'high', ...freshParams } },
           )
           // 총 크기를 헤더로 알 수 없어(CDN CORS) bitrate×duration으로 추정해 진행률 표시
           const durSec = data.duration ?? video.duration ?? 0
@@ -798,6 +804,10 @@ export default function PlayerPage() {
           // 503 = 백엔드가 Invidious 스트림 정보를 못 받음(latest_version 폴백) — 지금 재시도해도 같은 결과라 바로 포기
           const status = (error as { response?: { status?: number } })?.response?.status
           if ((error as DOMException)?.name === 'AbortError' || status === 503 || retries >= MAX_DOWNLOAD_RETRIES) throw error
+          if (!freshUsed && isStaleMediaUrlError(error)) {
+            freshUsed = true
+            freshNext = true
+          }
           retries += 1
           setDlProgress(0)
         }
